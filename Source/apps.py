@@ -14,6 +14,7 @@ import win32security        #Set registry permissions
 import threading              #Used in status window *Commands execute before window shows
 import glob                   #Search files/folders
 import requests               #Download Apps list from Github
+import time                   #Sleep between service checks
 import tkinter as tk                          #GUI
 from tkinter import messagebox, ttk           #GUI
 import tkinter.font as tkfont                 #GUI - Font
@@ -94,17 +95,14 @@ def service_check(service_name):
     if result.returncode == 0:
         return
     else:
-        subprocess.run(r"reg add HKLM\SYSTEM\CurrentControlSet\Services\{service_name} /v Start /t REG_DWORD /d 3 /f", shell=True, startupinfo=hide_console(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(f"reg add HKLM\\SYSTEM\\CurrentControlSet\\Services\\{service_name} /v Start /t REG_DWORD /d 3 /f", shell=True, startupinfo=hide_console(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(f"sc config {service_name} start= demand", startupinfo=hide_console(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(f"sc start {service_name}", shell=True, startupinfo=hide_console(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        counter = 0
-        while counter < 10:
+        for _ in range(10):
             result = subprocess.run(cmd, shell=True, capture_output=True)
             if result.returncode == 0:
                 return
-            counter += 1
-            for _ in range(10_000_000):
-                pass
+            time.sleep(0.5)
         #Update the GUI with error info
         listbox.delete(0, tk.END)
         listbox.insert(tk.END, "")
@@ -127,14 +125,14 @@ def download_database():
     final_path = r"C:\ProgramData\ShadowWhisperer\Apps\database_new.json"
     try:
         os.makedirs(os.path.dirname(tmp_path), exist_ok=True)
-        response = requests.get("https://raw.githubusercontent.com/ShadowWhisperer/AppExorcist/main/Source/apps.json")
+        response = requests.get("https://raw.githubusercontent.com/ShadowWhisperer/AppExorcist/main/Source/apps.json", timeout=15)
         if response.status_code == 200:
             with open(tmp_path, 'wb') as file:
                 file.write(response.content)
             with open(tmp_path, 'r') as file:
                 line_count = sum(1 for _ in file)
             os.replace(tmp_path, final_path) if line_count >= 4000 else os.remove(tmp_path)
-    except:
+    except Exception:
         pass
 
 def check_errors():
@@ -214,7 +212,7 @@ def rebuild_database():
     powershell_command = 'Get-AppxPackage -AllUsers | Where-Object { $_.Name -notlike "Microsoft.VCLibs.*" -and $_.Name -notlike "Microsoft.NET.*" } | Select-Object Name | Format-Table -AutoSize | Out-String -Width 10000'
     powershell_process = subprocess.Popen(['powershell', '-Command', powershell_command], startupinfo=hide_console(), stdout=subprocess.PIPE)
     powershell_output, _ = powershell_process.communicate()
-    powershell_output = powershell_output.decode('ascii')
+    powershell_output = powershell_output.decode('utf-8', errors='replace')
     #Parse output into app names
     installed_app_names = [line.strip() for line in powershell_output.strip().split('\n')[2:]]
     #Load JSON database
@@ -234,7 +232,7 @@ def build_database():
     powershell_command = 'Get-AppxPackage -AllUsers | Where-Object { $_.Name -notlike "Microsoft.VCLibs.*" -and $_.Name -notlike "Microsoft.NET.*" } | Select-Object Name, PackageFullName | Format-Table -AutoSize | Out-String -Width 10000'
     powershell_process = subprocess.Popen(['powershell', '-Command', powershell_command], startupinfo=hide_console(), stdout=subprocess.PIPE)
     powershell_output, _ = powershell_process.communicate()
-    powershell_output = powershell_output.decode('ascii')
+    powershell_output = powershell_output.decode('utf-8', errors='replace')
     powershell_output_lines = powershell_output.strip().split('\n')[2:]                #Remove header lines
     app_full_name_pairs = [line.split(maxsplit=1) for line in powershell_output_lines] #Parse output into pairs
     # Load JSON database_sw
@@ -751,13 +749,18 @@ def file_folders4(package_name, text_box):
 def display_status(message, text_box, is_green=False):
     if not message:  # Check if the message is empty or None
         return       # Ignore the function
-    if is_green:
-        text_box.insert(tk.END, message + '\n', 'green')  #Apply 'green' tag to the message
-        text_box.tag_config('green', foreground='green')  #Configure the 'green' tag
+    def _update_text_box():
+        if is_green:
+            text_box.insert(tk.END, message + '\n', 'green')  #Apply 'green' tag to the message
+            text_box.tag_config('green', foreground='green')  #Configure the 'green' tag
+        else:
+            text_box.configure(font=tkfont.Font(size=8))      #Configure the font size
+            text_box.insert(tk.END, message + '\n')
+        text_box.see(tk.END)
+    if threading.current_thread() is threading.main_thread():
+        _update_text_box()
     else:
-        text_box.configure(font=tkfont.Font(size=8))      #Configure the font size
-        text_box.insert(tk.END, message + '\n')           #Insert only the first 50 characters of the message
-    text_box.see(tk.END)
+        text_box.after(0, _update_text_box)
     # Save Log
     with open(r'C:\ProgramData\ShadowWhisperer\Apps\uninstall.log', 'a') as log_file:
         log_file.write(message + '\n')
@@ -787,7 +790,7 @@ def remove_apps_vers(package_name):
 
 
 #Start Uninstaller
-def remove_apps():
+def remove_apps(on_complete=None):
     status_window = tk.Toplevel()
     if REM: #Remnants
         status_window.title("Remnants")
@@ -805,7 +808,8 @@ def remove_apps():
         total_apps = len(selected_apps)
         current_app = 0
         for item in selected_apps:
-            package_name = app_list.set(item, "Package Name")
+            # selected_apps may contain tree item IDs (normal flow) or raw package names (Remnants flow)
+            package_name = app_list.set(item, "Package Name") if item in app_list.get_children() else item
             if not package_name:
                 continue
             current_app += 1
@@ -867,6 +871,8 @@ def remove_apps():
         #Finished message
         display_status("\nFinished!", text_box, is_green=True)
         display_status("Log: C:\\ProgramData\\ShadowWhisperer\\Apps\\uninstall.log", text_box)
+        if on_complete:
+            root.after(0, on_complete)
 
     #Start the removal process in a separate thread
     remove_thread = threading.Thread(target=remove_apps_thread)
@@ -876,6 +882,7 @@ def remove_apps():
 def remnants():
     buttons_disable()
     def remnants_close():
+        global REM
         REM = False   #Not removing remnants
         buttons_enable()
         remnants_box.destroy()
@@ -897,10 +904,8 @@ def remnants():
         selected_apps = [app for app in hide_no_apps_sw if app not in [entry["name"] for entry in database_path_data]]
         global REM
         REM = True
-        remove_apps()
+        remove_apps(on_complete=remnants_close)
 #===========#
-        # Enable the remnants button after the process is complete
-        remnants_close()
     #Text / buttons
     message_label = tk.Label(remnants_box, text="Delete traces of apps that are not installed?\n\nThis process will take a very long time.")
     message_label.grid(row=0, column=0, columnspan=2, padx=10, pady=10, sticky="n")
